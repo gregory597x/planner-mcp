@@ -29,6 +29,7 @@ import {
 } from "./planner_client.js";
 
 import { authConfigured, authenticate, keysFilePath } from "./api_keys.js";
+import { admit, isRestPath, isTailscaleAddr, resolveRest } from "./net_policy.js";
 
 import {
   routerAlign,
@@ -429,10 +430,8 @@ return server;
 //       /planner/*  → Planner       (PLANNER_BASE_URL, :8000)
 // Fail-closed: refuses to bind a non-loopback address without any key.
 
-const REST_PREFIXES: Array<[string, () => string]> = [
-  ["/router/", () => process.env.ADMIN_ROUTER_BASE_URL ?? "http://localhost:8765"],
-  ["/planner/", () => process.env.PLANNER_BASE_URL ?? "http://localhost:8000"],
-];
+// REST routing is an explicit (method, path) allowlist in net_policy.ts, not a
+// prefix pass-through.
 
 async function main() {
   const httpFlagIdx = process.argv.indexOf("--http");
@@ -448,10 +447,34 @@ async function main() {
         "@modelcontextprotocol/sdk/server/streamableHttp.js"
       );
       const http = await import("node:http");
-      const bind = process.env.PLANNER_MCP_BIND ?? "127.0.0.1";
+      // PLANNER_MCP_BIND accepts a comma-separated list so the gateway can sit
+      // on loopback AND the host's Tailscale address at once, without ever
+      // listening on 0.0.0.0. Tailscale-only reachability is then a property of
+      // the socket itself, not just of net_policy.ts.
+      const binds = (process.env.PLANNER_MCP_BIND ?? "127.0.0.1")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const bind = binds[0] ?? "127.0.0.1";
       const authOn = authConfigured();
 
-      if (!authOn && bind !== "127.0.0.1" && bind !== "localhost") {
+      const isLocalBind = (b: string) =>
+        b === "127.0.0.1" || b === "localhost" || b === "::1";
+      const nonLocalBinds = binds.filter((b) => !isLocalBind(b));
+
+      // A bind address that is neither loopback nor Tailscale is refused
+      // outright, so the socket itself can never face the open internet.
+      for (const b of nonLocalBinds) {
+        if (!isTailscaleAddr(b)) {
+          console.error(
+            `[planner-mcp] REFUSING to bind ${b}: not loopback and not in the ` +
+              `Tailscale range (100.64/10 or fd7a:115c:a1e0::/48).`,
+          );
+          process.exit(1);
+        }
+      }
+
+      if (!authOn && nonLocalBinds.length > 0) {
         console.error(
           `[planner-mcp] REFUSING to bind ${bind} without any API key. ` +
             `Set MCP_PUBLIC_API_KEY or create ${keysFilePath()}, or bind loopback.`,
@@ -471,9 +494,26 @@ async function main() {
         InstanceType<typeof StreamableHTTPServerTransport>
       >();
 
-      const httpServer = http.createServer(async (req, res) => {
+      const handler = async (
+        req: import("node:http").IncomingMessage,
+        res: import("node:http").ServerResponse,
+      ) => {
         try {
           const reqUrl = req.url ?? "/";
+
+          // Admission BEFORE auth: a leaked bearer key must not by itself be
+          // enough to reach the gateway from off the private network.
+          const gate = admit(req);
+          if (!gate.ok) {
+            console.error(
+              `[planner-mcp] ${new Date().toISOString()} admission DENIED ` +
+                `${req.method ?? "?"} ${reqUrl} — ${gate.reason}`,
+            );
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "forbidden: off-tailnet request" }));
+            return;
+          }
+
           if (authOn) {
             const keyName = authenticate(req.headers as Record<string, unknown>);
             if (keyName === null) {
@@ -489,21 +529,30 @@ async function main() {
             );
           }
 
-          const prefix = REST_PREFIXES.find(([p]) => reqUrl.startsWith(p));
-
-          if (prefix) {
-            const [pfx, base] = prefix;
+          // REST door. A /router/* or /planner/* path that is not on the
+          // allowlist is refused outright — it must never fall through to the
+          // MCP door, which would answer 400 and hide the real reason.
+          if (isRestPath(reqUrl)) {
             const method = req.method ?? "GET";
-            if (method !== "GET" && method !== "POST") {
-              res.writeHead(405, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ error: "method not allowed" }));
+            const target = resolveRest(method, reqUrl);
+            if (!target) {
+              console.error(
+                `[planner-mcp] ${new Date().toISOString()} REST DENIED ` +
+                  `${method} ${reqUrl} — not on the allowlist`,
+              );
+              res.writeHead(403, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  error: "forbidden: route not exposed over the gateway",
+                  hint: "local-only route; reach it on 127.0.0.1:8765",
+                }),
+              );
               return;
             }
             const chunks: Buffer[] = [];
             for await (const c of req) chunks.push(c as Buffer);
             const body = Buffer.concat(chunks);
-            const target = `${base()}/${reqUrl.slice(pfx.length)}`;
-            const upstream = await fetch(target, {
+            const upstream = await fetch(target.url, {
               method,
               headers:
                 method === "POST"
@@ -554,14 +603,35 @@ async function main() {
           }
           res.end(JSON.stringify({ error: `gateway error: ${msg}` }));
         }
-      });
+      };
 
-      httpServer.listen(httpPort, bind, () => {
-        console.error(
-          `[planner-mcp] Streamable HTTP (MCP) + REST proxy (/router, /planner) listening on ${bind}:${httpPort}` +
-            (authOn ? " [bearer auth ON]" : " [auth OFF]"),
-        );
-      });
+      const posture =
+        (authOn ? " [bearer auth ON]" : " [auth OFF]") +
+        (process.env.HUB_TRUST_ALL === "1"
+          ? " [!! HUB_TRUST_ALL=1 — tailnet admission DISABLED !!]"
+          : " [tailnet admission ON]");
+
+      for (const addr of binds) {
+        const srv = http.createServer(handler);
+        srv.on("error", (err: NodeJS.ErrnoException) => {
+          // A Tailscale address is absent while Tailscale is down. Loopback
+          // must still come up, so a secondary bind failing is not fatal.
+          if (isLocalBind(addr)) {
+            console.error(`[planner-mcp] FATAL: cannot bind ${addr}:${httpPort} — ${err.message}`);
+            process.exit(1);
+          }
+          console.error(
+            `[planner-mcp] WARNING: cannot bind ${addr}:${httpPort} — ${err.message}. ` +
+              `Tailscale may be down; loopback is unaffected.`,
+          );
+        });
+        srv.listen(httpPort, addr, () => {
+          console.error(
+            `[planner-mcp] Streamable HTTP (MCP) + REST allowlist (/router, /planner) ` +
+              `listening on ${addr}:${httpPort}${posture}`,
+          );
+        });
+      }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error(
